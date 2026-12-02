@@ -9,6 +9,7 @@ from langchain_groq import ChatGroq
 import os
 from dotenv import load_dotenv
 from State.state import CodeOpsState
+from Mcp.github_mcp import get_github_tools
 
 
 load_dotenv()
@@ -488,12 +489,12 @@ async def _try_push_files(
 
 
 # --------------------------------------------------
-# 5. MAIN NODE
+# 5. MAIN NODES (TEST GENERATION & PR CREATION)
 # --------------------------------------------------
 
-async def fix_test_pr_node(state: dict[str, Any]) -> dict[str, Any]:
+async def generate_tests_node(state: dict[str, Any]) -> dict[str, Any]:
 
-    print("\n========== FIX TEST PR NODE STARTED ==========")
+    print("\n========== GENERATE TESTS NODE STARTED ==========")
 
     test_files = {}
     test_results = []
@@ -535,7 +536,7 @@ async def fix_test_pr_node(state: dict[str, Any]) -> dict[str, Any]:
         # STEP 2: GITHUB MCP TOOLS
         # --------------------------------------------------
 
-        tools_ref = globals().get("github_tools")
+        tools_ref = await get_github_tools()
 
         if not isinstance(tools_ref, (list, tuple)):
             raise TypeError("github_tools must be a list or tuple.")
@@ -546,16 +547,8 @@ async def fix_test_pr_node(state: dict[str, Any]) -> dict[str, Any]:
             if getattr(tool, "name", None)
         }
 
-        create_pr_tool = (
-            github_tool_map.get("create_pull_request")
-            or github_tool_map.get("create_pr")
-        )
-
         push_files_tool = github_tool_map.get("push_files")
         get_me_tool = github_tool_map.get("get_me")
-
-        if not create_pr_tool:
-            raise ValueError("GitHub create_pull_request tool is missing.")
 
         if not push_files_tool:
             raise ValueError("GitHub push_files tool is missing.")
@@ -801,7 +794,7 @@ Short explanation of tests
                 test_files = {}
 
         # --------------------------------------------------
-        # STEP 5: VERIFY FORK BRANCH
+        # STEP 5: VERIFY FORK BRANCH & RETURN TEST STATE
         # --------------------------------------------------
 
         if files_pushed:
@@ -812,28 +805,92 @@ Short explanation of tests
                 branch_name,
             )
 
-        # --------------------------------------------------
-        # STEP 6: CREATE PULL REQUEST
-        # --------------------------------------------------
+        fixes_were_pushed = bool(state.get("github_push_result")) or (
+            state.get("current_status") == "fixes_pushed_to_fork"
+        )
+        branch_ready = files_pushed or fixes_were_pushed
 
-        if not files_pushed:
+        if not branch_ready:
             skip_msg = (
-                f"Skipped PR creation because branch '{branch_name}' "
-                f"could not be pushed."
+                f"Branch '{branch_name}' could not be pushed."
             )
             print(skip_msg)
             errors.append(skip_msg)
-            return {
-                **state,
-                "fork_owner": fork_owner,
-                "base_branch": base_branch,
-                "test_files": test_files,
-                "test_results": test_results,
-                "test_push_result": test_push_result,
-                "fix_errors": errors,
-                "error": errors,
-                "current_status": "fix_test_pr_partial",
-            }
+
+        tests_passed = bool(test_files) and all(
+            item.get("status") == "generated_and_syntax_valid"
+            for item in test_results
+        )
+
+        return {
+            **state,
+            "fork_owner": fork_owner,
+            "base_branch": base_branch,
+            "test_files": test_files,
+            "test_results": test_results,
+            "tests_passed": tests_passed,
+            "test_push_result": test_push_result,
+            "fix_errors": errors,
+            "error": errors,
+            "errors": errors,
+            "current_status": "tests_ready" if branch_ready else "tests_push_failed",
+        }
+
+    except Exception as exc:
+
+        error_message = str(exc)
+        errors.append(error_message)
+
+        print("\n========== GENERATE TESTS NODE FAILED ==========")
+        print(error_message)
+        print(traceback.format_exc())
+
+        return {
+            **state,
+            "fork_owner": fork_owner,
+            "test_files": test_files,
+            "test_results": test_results,
+            "tests_passed": False,
+            "fix_errors": errors,
+            "error": errors,
+            "errors": errors,
+            "current_status": "test_generation_failed",
+        }
+
+
+async def create_pr_node(state: dict[str, Any]) -> dict[str, Any]:
+    """Create the GitHub Pull Request after HITL approval."""
+    print("\n========== CREATE PR NODE STARTED ==========")
+
+    errors = list(state.get("fix_errors") or state.get("error") or [])
+    repo_owner = (state.get("repo_owner") or "").strip()
+    repo_name = (state.get("repo_name") or "").strip()
+    fork_owner = (state.get("fork_owner") or repo_owner).strip()
+    branch_name = (state.get("fix_branch") or "codeops/bug-fixes").strip()
+    base_branch = (state.get("base_branch") or "main").strip()
+    validated_files = state.get("validated_files") or state.get("fixed_files") or {}
+    test_files = state.get("test_files") or {}
+    fix_summaries = state.get("fix_summaries") or []
+
+    try:
+        if not repo_owner or not repo_name:
+            raise ValueError("Repository owner/name missing in state.")
+
+        if not isinstance(validated_files, dict) or not validated_files:
+            raise ValueError("No validated files available for PR.")
+
+        tools_ref = await get_github_tools()
+        github_tool_map = {
+            tool.name: tool
+            for tool in tools_ref
+            if getattr(tool, "name", None)
+        }
+        create_pr_tool = (
+            github_tool_map.get("create_pull_request")
+            or github_tool_map.get("create_pr")
+        )
+        if not create_pr_tool:
+            raise ValueError("GitHub create_pull_request tool is missing.")
 
         head_ref = _build_head_ref(
             fork_owner,
@@ -887,7 +944,6 @@ Short explanation of tests
         })
 
         if _mcp_result_failed(pr_result):
-
             raise RuntimeError(
                 f"Pull request creation failed: {pr_result}"
             )
@@ -902,39 +958,41 @@ Short explanation of tests
 
         print(f"\nPull request created successfully: {pr_url}")
 
-        # --------------------------------------------------
-        # STEP 7: RETURN STATE
-        # --------------------------------------------------
-
         return {
             **state,
             "fork_owner": fork_owner,
             "base_branch": base_branch,
-            "test_files": test_files,
-            "test_results": test_results,
-            "test_push_result": test_push_result,
             "pr_result": pr_result,
             "pr_url": pr_url,
             "fix_errors": errors,
             "error": errors,
+            "errors": errors,
             "current_status": "pr_created",
         }
 
     except Exception as exc:
-
         error_message = str(exc)
         errors.append(error_message)
 
-        print("\n========== FIX TEST PR NODE FAILED ==========")
+        print("\n========== CREATE PR NODE FAILED ==========")
         print(error_message)
         print(traceback.format_exc())
 
         return {
             **state,
             "fork_owner": fork_owner,
-            "test_files": test_files,
-            "test_results": test_results,
+            "base_branch": base_branch,
+            "pr_errors": [error_message],
             "fix_errors": errors,
             "error": errors,
-            "current_status": "fix_test_pr_failed",
+            "errors": errors,
+            "current_status": "create_pr_failed",
         }
+
+
+async def fix_test_pr_node(state: dict[str, Any]) -> dict[str, Any]:
+    """Combined test generation + PR creation node (kept for compatibility)."""
+    test_state = await generate_tests_node(state)
+    if test_state.get("current_status") != "tests_ready":
+        return test_state
+    return await create_pr_node(test_state)

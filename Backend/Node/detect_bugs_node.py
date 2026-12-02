@@ -6,6 +6,7 @@ import traceback
 from typing import Annotated, Any
 from State.state import CodeOpsState
 from Models.model import Bug_Analysis_Model
+from Mcp.github_mcp import get_github_tools
 
 from pydantic import BaseModel, BeforeValidator, Field
 
@@ -72,8 +73,8 @@ class BugDetectionResult(BaseModel):
 # --------------------------------------------------
 
 
-def _resolve_file_contents_tool():
-    tools = globals().get("github_tools")
+async def _resolve_file_contents_tool():
+    tools = await get_github_tools()
     if not isinstance(tools, (list, tuple)):
         raise TypeError("github_tools must be a list or tuple of MCP tools.")
 
@@ -367,7 +368,7 @@ async def detect_bugs_node(state: CodeOpsState) -> dict:
         if not repo_tree:
             raise ValueError("Repository tree is empty or missing.")
 
-        file_tool = _resolve_file_contents_tool()
+        file_tool = await _resolve_file_contents_tool()
 
         if Bug_Analysis_Model is None:
             raise ValueError("Bug_Analysis_Model is not defined.")
@@ -650,7 +651,7 @@ Respond strictly as a valid json object with key "bugs":
 """
 
             try:
-                batch_bugs = await _invoke_bug_batch_model(analysis_model, prompt)
+                batch_bugs = await _invoke_bug_batch_model(Bug_Analysis_Model, prompt)
                 all_bugs.extend(batch_bugs)
                 successful_batches += 1
 

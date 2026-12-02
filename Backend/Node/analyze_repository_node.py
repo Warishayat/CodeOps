@@ -5,6 +5,7 @@ import traceback
 from typing import Any
 from State.state import CodeOpsState
 from Models.model import Analysis_Model
+from utils.RepoAnalysis import RepositoryAnalysis
 
 
 def _strip_code_fences(text: str) -> str:
@@ -236,7 +237,7 @@ async def analyze_repository_node(state: CodeOpsState) -> dict:
             "repository": {
                 "owner": owner,
                 "name": repo_name,
-                "url": state.get("repo_url", ""),
+                "url": str(state.get("repo_url") or ""),
             },
             "technologies": state.get("repo_tools") or {},
             "file_structure": file_structure,

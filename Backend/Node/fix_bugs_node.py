@@ -8,7 +8,7 @@ import os
 import asyncio
 from langchain_groq import ChatGroq
 from State.state import CodeOpsState
-from Mcp.github_mcp import github_tools
+from Mcp.github_mcp import get_github_tools
 from dotenv import load_dotenv
 
 
@@ -275,7 +275,7 @@ async def fix_bugs_node(state):
         # --------------------------------------------------
         # STEP 3: RESOLVE GITHUB MCP TOOLS FROM LIST
         # --------------------------------------------------
-        tools_list = globals().get("github_tools")
+        tools_list = await get_github_tools()
         if not isinstance(tools_list, (list, tuple)):
             raise TypeError(
                 "github_tools must be a list or tuple of MCP tools."
@@ -448,14 +448,23 @@ Brief explanation of changes
         # --------------------------------------------------
         # STEP 7: STOP IF NOTHING VALIDATED
         # --------------------------------------------------
+        fix_summary_map = {
+            item["file_path"]: item["summary"]
+            for item in fix_summaries
+            if isinstance(item, dict) and item.get("file_path")
+        }
+
         if not validated_files:
             return {
                 **state,
                 "fixed_files": fixed_files,
                 "validated_files": {},
                 "rejected_files": rejected_files,
+                "fix_summary": fix_summary_map,
                 "fix_summaries": fix_summaries,
                 "fix_errors": errors,
+                "error": errors,
+                "errors": errors,
                 "fix_branch": branch_name,
                 "current_status": "fix_validation_failed",
             }
@@ -485,7 +494,7 @@ Brief explanation of changes
         print(f"Fork owner: {fork_owner}")
 
         # --------------------------------------------------
-        # STEP 9: PUSH VALIDATED FILES TO FORK
+        # STEP 9: PUSH VALIDATED FILES TO FORK (AUTO-FORK IF NEEDED)
         # --------------------------------------------------
         files_to_push = [
             {
@@ -495,13 +504,35 @@ Brief explanation of changes
             for file_path, content in validated_files.items()
         ]
 
-        push_result = await push_files_tool.ainvoke({
-            "owner": fork_owner,
-            "repo": repo_name,
-            "branch": branch_name,
-            "files": files_to_push,
-            "message": "CodeOps: fix detected repository bugs",
-        })
+        try:
+            push_result = await push_files_tool.ainvoke({
+                "owner": fork_owner,
+                "repo": repo_name,
+                "branch": branch_name,
+                "files": files_to_push,
+                "message": "CodeOps: fix detected repository bugs",
+            })
+        except Exception as push_exc:
+            if fork_owner.lower() != repo_owner.lower() and "404" in str(push_exc):
+                fork_tool = (
+                    github_tool_map.get("fork_repository")
+                    or github_tool_map.get("create_fork")
+                )
+                if fork_tool:
+                    print(f"Fork not found on {fork_owner}/{repo_name}; creating fork...")
+                    await fork_tool.ainvoke({"owner": repo_owner, "repo": repo_name})
+                    await asyncio.sleep(2.5)
+                    push_result = await push_files_tool.ainvoke({
+                        "owner": fork_owner,
+                        "repo": repo_name,
+                        "branch": branch_name,
+                        "files": files_to_push,
+                        "message": "CodeOps: fix detected repository bugs",
+                    })
+                else:
+                    raise
+            else:
+                raise
 
         print("Push operation completed.")
 
@@ -513,8 +544,11 @@ Brief explanation of changes
             "fixed_files": fixed_files,
             "validated_files": validated_files,
             "rejected_files": rejected_files,
+            "fix_summary": fix_summary_map,
             "fix_summaries": fix_summaries,
             "fix_errors": errors,
+            "error": errors,
+            "errors": errors,
             "fix_branch": branch_name,
             "fork_owner": fork_owner,
             "fork_repo": repo_name,
@@ -536,6 +570,8 @@ Brief explanation of changes
             "rejected_files": rejected_files,
             "fix_summaries": fix_summaries,
             "fix_errors": errors,
+            "error": errors,
+            "errors": errors,
             "fix_branch": branch_name,
             "current_status": "fix_bugs_failed",
         }

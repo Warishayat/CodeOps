@@ -1,25 +1,11 @@
+import asyncio
 import json
 import os
 import re
 import traceback
 from urllib.parse import urlparse
-from Mcp.github_mcp import github_tools
+from Mcp.github_mcp import get_github_tools
 from State.state import CodeOpsState
-
-
-# --------------------------------------------------
-# 1. GitHub MCP Tools
-# --------------------------------------------------
-
-tree_tool = next(
-    tool for tool in github_tools
-    if tool.name == "get_repository_tree"
-)
-
-file_tool = next(
-    tool for tool in github_tools
-    if tool.name == "get_file_contents"
-)
 
 
 # --------------------------------------------------
@@ -310,6 +296,40 @@ def detect_technologies(clean_tree, file_contents):
     }
 
 
+async def _fetch_tree_skipping_ignored(tree_tool, owner: str, repo: str) -> list[dict]:
+    """Walk repository tree non-recursively while skipping ignored directories."""
+    collected: list[dict] = []
+
+    async def _walk(tree_sha: str | None, prefix: str):
+        args = {"owner": owner, "repo": repo, "recursive": False}
+        if tree_sha:
+            args["tree_sha"] = tree_sha
+        res = await asyncio.wait_for(tree_tool.ainvoke(args), timeout=20.0)
+        entries = parse_tree_response(res)
+        subdirs = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = (entry.get("path") or "").strip("/")
+            if not name:
+                continue
+            full_path = f"{prefix}/{name}" if prefix else name
+            entry_type = entry.get("type")
+            if entry_type == "tree":
+                if name in IGNORED_DIRS or name.lower() in IGNORED_DIRS:
+                    continue
+                if entry.get("sha"):
+                    subdirs.append((entry["sha"], full_path))
+            elif entry_type == "blob":
+                collected.append({**entry, "path": full_path})
+
+        for sub_sha, sub_prefix in subdirs:
+            await _walk(sub_sha, sub_prefix)
+
+    await _walk(None, "")
+    return collected
+
+
 # --------------------------------------------------
 # 6. Main Explore Repository Node
 # --------------------------------------------------
@@ -317,7 +337,7 @@ def detect_technologies(clean_tree, file_contents):
 async def explore_repository_node(state: CodeOpsState) -> dict:
     try:
         # STEP 1: Extract repository owner and name
-        parsed = urlparse(state["repo_url"])
+        parsed = urlparse(str(state["repo_url"]))
 
         if parsed.scheme not in ("http", "https"):
             raise ValueError("Invalid GitHub repository URL.")
@@ -338,14 +358,30 @@ async def explore_repository_node(state: CodeOpsState) -> dict:
 
         print(f"Exploring repository: {owner}/{repo}")
 
-        # STEP 2: Retrieve repository tree using MCP
-        tree_result = await tree_tool.ainvoke({
-            "owner": owner,
-            "repo": repo,
-            "recursive": True,
-        })
+        github_tools = await get_github_tools()
+        tree_tool = next(
+            tool for tool in github_tools
+            if tool.name == "get_repository_tree"
+        )
+        file_tool = next(
+            tool for tool in github_tools
+            if tool.name == "get_file_contents"
+        )
 
-        raw_tree = parse_tree_response(tree_result)
+        # STEP 2: Retrieve repository tree using MCP (fallback to non-recursive walk on timeout)
+        try:
+            tree_result = await asyncio.wait_for(
+                tree_tool.ainvoke({
+                    "owner": owner,
+                    "repo": repo,
+                    "recursive": True,
+                }),
+                timeout=20.0,
+            )
+            raw_tree = parse_tree_response(tree_result)
+        except TimeoutError:
+            print("Recursive tree timed out; walking tree non-recursively while skipping ignored dirs...")
+            raw_tree = await _fetch_tree_skipping_ignored(tree_tool, owner, repo)
 
         if not raw_tree:
             raise ValueError("Repository tree is empty.")

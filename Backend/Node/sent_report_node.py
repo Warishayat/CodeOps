@@ -103,6 +103,63 @@ def _collect_errors(state: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(collected))
 
 
+def _build_report_summary(state: dict[str, Any]) -> str:
+    """Create a deterministic human-readable summary from the pipeline state."""
+    owner = str(state.get("repo_owner") or "").strip()
+    name = str(state.get("repo_name") or "").strip()
+    repo = f"{owner}/{name}".strip("/") or "the target repository"
+
+    bugs = state.get("classified_bugs") or state.get("bugs") or []
+    fixed = state.get("validated_files") or state.get("fixed_files") or {}
+    tests = state.get("test_files") or {}
+    status = str(state.get("current_status") or "unknown").replace("_", " ")
+    approval = str(state.get("approval_status") or "").lower()
+    pr_url = str(state.get("pr_url") or "").strip()
+
+    parts = [f'CodeOps finished the {repo} run with status "{status}".']
+
+    if bugs:
+        counts: dict[str, int] = {}
+        for bug in bugs:
+            if isinstance(bug, dict):
+                severity = str(bug.get("severity") or "unrated").lower()
+                counts[severity] = counts.get(severity, 0) + 1
+        breakdown = ", ".join(f"{count} {severity}" for severity, count in sorted(counts.items()))
+        parts.append(
+            f"Detected {len(bugs)} bug(s)"
+            + (f" ({breakdown})" if breakdown else "")
+            + "."
+        )
+    else:
+        parts.append("No qualifying bugs were detected.")
+
+    if isinstance(fixed, dict) and fixed:
+        names = [str(path) for path in fixed.keys()]
+        shown = ", ".join(names[:4]) + ("..." if len(names) > 4 else "")
+        parts.append(f"Applied validated fixes to {len(names)} file(s): {shown}.")
+
+    if isinstance(tests, dict) and tests:
+        parts.append(
+            f"Generated {len(tests)} test file(s). "
+            + ("Tests passed." if state.get("tests_passed") else "Tests did not pass.")
+        )
+
+    if pr_url:
+        parts.append(f"Pull request: {pr_url}")
+    elif approval in {"rejected", "reject"} or "skip" in status:
+        parts.append("Pull request creation was skipped because the change was rejected.")
+    elif "create pr failed" in status:
+        parts.append("Pull request creation failed; see the run errors for details.")
+
+    errors = _collect_errors(state)
+    if errors and any(word in status for word in ("fail", "error")):
+        parts.append(
+            "Notes: " + "; ".join(errors[:3]) + ("..." if len(errors) > 3 else "")
+        )
+
+    return " ".join(parts)
+
+
 # ==================================================
 # 2. BUILD EMAIL REPORT
 # ==================================================
@@ -346,6 +403,23 @@ async def sent_report_node(state: dict[str, Any]) -> dict[str, Any]:
     errors = _collect_errors(state)
     extracted_url = _extract_pr_url(state.get("pr_result")) or state.get("pr_url", "")
 
+    existing_summary = str(state.get("report_summary") or "").strip()
+    if not existing_summary or existing_summary.startswith(
+        "Pull request creation was skipped because"
+    ):
+        report_summary = _build_report_summary({
+            **state,
+            "pr_url": extracted_url,
+        })
+    else:
+        report_summary = existing_summary
+
+    state_with_summary = {
+        **state,
+        "pr_url": extracted_url,
+        "report_summary": report_summary,
+    }
+
     recipient_email = (
         state.get("user_email")
         or state.get("recipient_email")
@@ -374,10 +448,7 @@ async def sent_report_node(state: dict[str, Any]) -> dict[str, Any]:
         if not sender_email:
             raise ValueError("Sender email is missing.")
 
-        subject, text_body, html_body = _build_report_payloads({
-            **state,
-            "pr_url": extracted_url,
-        })
+        subject, text_body, html_body = _build_report_payloads(state_with_summary)
 
         msg = MIMEMultipart("alternative")
         msg["Subject"] = subject
@@ -400,7 +471,7 @@ async def sent_report_node(state: dict[str, Any]) -> dict[str, Any]:
         print(f"Report email sent successfully to {recipient_email}")
 
         return {
-            **state,
+            **state_with_summary,
             "pr_url": extracted_url,
             "report_email_sent": True,
             "report_recipient": recipient_email,
@@ -417,7 +488,7 @@ async def sent_report_node(state: dict[str, Any]) -> dict[str, Any]:
         print(traceback.format_exc())
 
         return {
-            **state,
+            **state_with_summary,
             "pr_url": extracted_url,
             "report_email_sent": False,
             "report_recipient": recipient_email,

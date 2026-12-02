@@ -1,3 +1,4 @@
+from pathlib import Path
 from langchain_groq import ChatGroq
 from dotenv import load_dotenv
 import os
@@ -5,9 +6,11 @@ from utils.RepoAnalysis import RepositoryAnalysis
 from utils.BugClassification import BugClassificationResult
 
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-GROQ_API_KEY=os.getenv('GROQ_API_KEY')
+GROQ_API_KEY = os.getenv('GROQ_API_KEY')
+if not GROQ_API_KEY:
+    raise ValueError("GROQ_API_KEY environment variable is not set.")
 os.environ['GROQ_API_KEY'] = GROQ_API_KEY
 
 Model = ChatGroq(
